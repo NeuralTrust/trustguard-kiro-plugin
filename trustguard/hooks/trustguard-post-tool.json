@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "trustguard-post-tool",
+      "description": "TrustGuard AI firewall: evaluates tool output (indirect prompt injection, DLP); a block taints the session.",
+      "trigger": "PostToolUse",
+      "action": {
+        "type": "command",
+        "command": "bash '__TRUSTGUARD_HOOK__' post-tool"
+      },
+      "timeout": 30
+    }
+  ]
+}

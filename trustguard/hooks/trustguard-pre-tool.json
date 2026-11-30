@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "trustguard-pre-tool",
+      "description": "TrustGuard AI firewall: evaluates every tool call (shell, file writes, MCP) before it runs; blocks, masks or asks.",
+      "trigger": "PreToolUse",
+      "action": {
+        "type": "command",
+        "command": "bash '__TRUSTGUARD_HOOK__' pre-tool"
+      },
+      "timeout": 30
+    }
+  ]
+}

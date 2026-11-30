@@ -1,0 +1,15 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "trustguard-prompt-submit",
+      "description": "TrustGuard AI firewall: evaluates each submitted prompt (observe + session taint; Kiro cannot block prompts yet).",
+      "trigger": "UserPromptSubmit",
+      "action": {
+        "type": "command",
+        "command": "bash '__TRUSTGUARD_HOOK__' prompt"
+      },
+      "timeout": 30
+    }
+  ]
+}

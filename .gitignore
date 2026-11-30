@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.pyc
+
+# Local state (never commit keys or logs)
+kiro.json
+*.jsonl
+.kiro/
+
+# Editor / OS
+.DS_Store
+*.swp
