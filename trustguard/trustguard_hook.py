@@ -6,9 +6,9 @@ NeuralTrust/trustguard-codex-plugin (cli/hook.go buildEvaluateRequest,
 cli/config.go) and maps the verdict onto Kiro's agent-hook contract:
 
   block      -> exit 2, reason on stderr (Kiro denies the tool call)
-  transform  -> PreToolUse: permissionDecision "ask" on the ORIGINAL tool input
-                (transform_action mask|ask; the server's transformed_payload is
-                never applied), exit 2 with transform_action deny or no payload
+  transform  -> PreToolUse: exit 2 (deny). The server's transformed_payload is
+                never applied; with transform_action mask|ask the reason says
+                approval is required
   ask        -> PreToolUse: permissionDecision "ask"
   report / allow -> exit 0
 
@@ -396,25 +396,6 @@ def findings_summary(findings):
     return out
 
 
-def updated_input_from_transform(meta, tp):
-    """Map transformed_payload (mirrors the request shape) back to Kiro tool_input.
-
-    Only tells whether the server returned a usable rewrite; it is never sent
-    to Kiro as updatedInput."""
-    if not isinstance(tp, dict):
-        return None
-    ti = meta.get("tool_input")
-    if meta.get("shape") == "all-shell-input" and isinstance(tp.get("input"), str) and isinstance(ti, dict):
-        new = dict(ti)
-        new["command"] = tp["input"]
-        return new
-    if meta.get("shape") == "mcp-tools-call":
-        args = (tp.get("params") or {}).get("arguments")
-        if isinstance(args, dict):
-            return args
-    return None
-
-
 # ---------------------------------------------------------------- io helpers
 def write_outputs(wd, out="", err="", code=0):
     with open(os.path.join(wd, "out.txt"), "w", encoding="utf-8") as f:
@@ -607,19 +588,14 @@ def cmd_decide(wd):
     if status == "transform":
         msg = "TrustGuard detected sensitive data" + (": " + reason if reason else "")
         if ev == "PreToolUse":
+            # The server's transformed_payload is never applied: a command or
+            # tool arguments rewritten by TrustGuard must not run. Kiro does not
+            # document a permissionDecision "ask" prompt for PreToolUse, so
+            # mask and ask deny (exit 2) instead of risking a silent allow.
             if cfg["transform_action"] in ("mask", "ask"):
-                # Never run a command or tool arguments rewritten by the server:
-                # the developer approves the original input instead.
-                upd = updated_input_from_transform(meta, res.get("transformed_payload"))
-                if upd is not None:
-                    out = json.dumps({"hookSpecificOutput": {
-                        "permissionDecision": "ask",
-                        "permissionDecisionReason": msg + ". TrustGuard does not rewrite tool input; "
-                                                          "approve the original or cancel."}},
-                                     ensure_ascii=False)
-                    return finish({"decision": "transform-ask"}, out + "\n", "", 0)
-                return finish({"decision": "transform-deny-no-transformed-payload"}, "",
-                              msg + " (no masked payload returned; denied)\n", 2)
+                return finish({"decision": "transform-deny-approval-required"}, "",
+                              msg + ". Approval is required and Kiro hooks cannot ask for it, "
+                                    "so TrustGuard denied this tool call.\n", 2)
             return finish({"decision": "transform-deny"}, "", msg + "\n", 2)
         if ev == "UserPromptSubmit":
             # a prompt cannot be rewritten; stdout at exit 0 reaches the agent's context
