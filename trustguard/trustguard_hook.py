@@ -6,8 +6,9 @@ NeuralTrust/trustguard-codex-plugin (cli/hook.go buildEvaluateRequest,
 cli/config.go) and maps the verdict onto Kiro's agent-hook contract:
 
   block      -> exit 2, reason on stderr (Kiro denies the tool call)
-  transform  -> PreToolUse: hookSpecificOutput.updatedInput built from
-                transformed_payload (transform_action mask|ask), else exit 2
+  transform  -> PreToolUse: permissionDecision "ask" on the ORIGINAL tool input
+                (transform_action mask|ask; the server's transformed_payload is
+                never applied), exit 2 with transform_action deny or no payload
   ask        -> PreToolUse: permissionDecision "ask"
   report / allow -> exit 0
 
@@ -396,7 +397,10 @@ def findings_summary(findings):
 
 
 def updated_input_from_transform(meta, tp):
-    """Map transformed_payload (mirrors the request shape) back to Kiro tool_input."""
+    """Map transformed_payload (mirrors the request shape) back to Kiro tool_input.
+
+    Only tells whether the server returned a usable rewrite; it is never sent
+    to Kiro as updatedInput."""
     if not isinstance(tp, dict):
         return None
     ti = meta.get("tool_input")
@@ -604,14 +608,16 @@ def cmd_decide(wd):
         msg = "TrustGuard detected sensitive data" + (": " + reason if reason else "")
         if ev == "PreToolUse":
             if cfg["transform_action"] in ("mask", "ask"):
+                # Never run a command or tool arguments rewritten by the server:
+                # the developer approves the original input instead.
                 upd = updated_input_from_transform(meta, res.get("transformed_payload"))
                 if upd is not None:
                     out = json.dumps({"hookSpecificOutput": {
-                        "permissionDecision": "allow" if cfg["transform_action"] == "mask" else "ask",
-                        "permissionDecisionReason": msg + " (masked by TrustGuard)",
-                        "updatedInput": upd}}, ensure_ascii=False)
-                    rec["updated_input"] = upd
-                    return finish({"decision": "transform-updatedInput"}, out + "\n", "", 0)
+                        "permissionDecision": "ask",
+                        "permissionDecisionReason": msg + ". TrustGuard does not rewrite tool input; "
+                                                          "approve the original or cancel."}},
+                                     ensure_ascii=False)
+                    return finish({"decision": "transform-ask"}, out + "\n", "", 0)
                 return finish({"decision": "transform-deny-no-transformed-payload"}, "",
                               msg + " (no masked payload returned; denied)\n", 2)
             return finish({"decision": "transform-deny"}, "", msg + "\n", 2)

@@ -2,7 +2,7 @@
 
 AI firewall for the [Kiro](https://kiro.dev) agent (AWS). Kiro agent hooks call
 `trustguard-hook.sh`, which maps Kiro hook events to TrustGuard
-`POST /v1/evaluate` and returns allow / deny / ask, or a masked tool input.
+`POST /v1/evaluate` and returns allow / deny / ask.
 
 Same model as the [Cursor plugin](https://github.com/NeuralTrust/trustguard-cursor-plugin)
 and the [Codex plugin](https://github.com/NeuralTrust/trustguard-codex-plugin):
@@ -14,8 +14,8 @@ only `bash`, `curl` and `python3`, all present on a stock macOS.
 
 | Kiro event | What is evaluated | TrustGuard protocol | Direction | Enforcement |
 |---|---|---|---|---|
-| `PreToolUse` (`execute_bash` / `execute_pwsh`) | the shell command | `all` | input | `block` → exit 2 (Kiro denies the call). `transform` → command rewritten via `updatedInput` with the masked value |
-| `PreToolUse` (`fs_write`, `read_file`, MCP and other tools) | the tool arguments as an MCP `tools/call` | `mcp` | input | `block` → deny. `transform` → masked arguments via `updatedInput`. `ask` → Kiro approval prompt |
+| `PreToolUse` (`execute_bash` / `execute_pwsh`) | the shell command | `all` | input | `block` → exit 2 (Kiro denies the call). `transform` → `ask` on the original command (never rewritten) |
+| `PreToolUse` (`fs_write`, `read_file`, MCP and other tools) | the tool arguments as an MCP `tools/call` | `mcp` | input | `block` → deny. `transform` → `ask` on the original arguments (never rewritten). `ask` → Kiro approval prompt |
 | `PostToolUse` | the tool output (incl. MCP results) | `mcp` result | output | `block` (e.g. indirect prompt injection) → the agent is told to treat the output as untrusted **and the session is tainted** |
 | `UserPromptSubmit` | the prompt | `llm` | input | **observe + taint** (see Limitations). `block` taints the session; `transform` adds a "do not repeat sensitive values" note to the agent context |
 
@@ -95,7 +95,7 @@ Repeat `make install-local WORKSPACE=…` for every project you want protected
 | `data_url` | — | `TRUSTGUARD_DATA_URL` | TrustGuard data plane (serves `/v1/evaluate`). `base_url` is still read for older configs |
 | `api_key` | — | `TRUSTGUARD_API_KEY` | Collector API key (`tgk_…`) |
 | `fail_mode` | `open` | `TRUSTGUARD_FAIL_MODE` | `closed` denies every tool call when TrustGuard is unreachable, errors or the config is broken. `setup-key` writes `closed` |
-| `transform_action` | `mask` | `TRUSTGUARD_TRANSFORM_ACTION` | On a DLP `transform`: `mask` runs the tool with the masked input, `ask` shows the masked input for approval, `deny` blocks |
+| `transform_action` | `mask` | `TRUSTGUARD_TRANSFORM_ACTION` | On a DLP `transform` of a tool call: `mask` and `ask` ask for approval of the original input (TrustGuard never rewrites a command or tool arguments), `deny` blocks |
 | `timeout_ms` | `5000` | `TRUSTGUARD_TIMEOUT_MS` | Per-call timeout |
 | `max_content_bytes` | `262144` | | Tool output sent to TrustGuard is clipped to this size |
 | `consumer_id` | — | `TRUSTGUARD_CONSUMER_ID` | Sent as `consumer_id` only when set |
