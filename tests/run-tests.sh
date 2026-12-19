@@ -1,26 +1,33 @@
 #!/bin/bash
-# Offline tests of TrustGuard for Kiro against tests/mock_trustguard.py
-# (no real API, no real key). Installs into temporary dirs; never touches
+# Offline tests of TrustGuard for Kiro against tests/mock_trustguard.py and
+# tests/mock_broker.py (no real API, no real key, no real TrustSensor agent). Installs into temporary dirs; never touches
 # ~/.trustguard or a real workspace. Prints PASS/FAIL per case.
 set -u
 # no real key/URL/config from the environment may reach the mock
 unset TRUSTGUARD_API_KEY TRUSTGUARD_DATA_URL TRUSTGUARD_FAIL_MODE TRUSTGUARD_TRANSFORM_ACTION \
-      TRUSTGUARD_CONSUMER_ID TRUSTGUARD_TIMEOUT_MS TRUSTGUARD_DEBUG
+      TRUSTGUARD_CONSUMER_ID TRUSTGUARD_TIMEOUT_MS TRUSTGUARD_DEBUG TRUSTGUARD_BROKER TRUSTGUARD_BROKER_ENDPOINT
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d "${TMPDIR:-/tmp}/trustguard-kiro-test.XXXXXX")"
 PORT="${MOCK_PORT:-18089}"
 REQLOG="$T/mock-requests.jsonl"
 python3 "$REPO/tests/mock_trustguard.py" "$PORT" "$REQLOG" &
 MOCK_PID=$!
-trap 'kill $MOCK_PID 2>/dev/null; wait $MOCK_PID 2>/dev/null; rm -rf "$T"' EXIT
+# The mock broker listens in a private directory; the hook only uses it where a test points it there.
+BK="$T/bk"; mkdir -p "$BK"; chmod 700 "$BK"
+BSOCK="$BK/broker.sock"; BANS="$T/broker-answer.json"; BREQ="$T/broker-requests.jsonl"
+python3 "$REPO/tests/mock_broker.py" "$BSOCK" "$BANS" "$BREQ" &
+BROKER_PID=$!
+trap 'kill $MOCK_PID $BROKER_PID 2>/dev/null; wait $MOCK_PID $BROKER_PID 2>/dev/null; rm -rf "$T"' EXIT
 export TRUSTGUARD_KIRO_HOME="$T/install"
 export TRUSTGUARD_KIRO_CONFIG="$T/kiro.json"
 export TRUSTGUARD_KIRO_SYSTEM_CONFIG="$T/system-kiro.json"   # absent unless a test writes it
 export TRUSTGUARD_KIRO_LOG_DIR="$T/logs"
+# The standalone plugin: broker "auto", and no TrustSensor broker on the device.
+export TRUSTGUARD_BROKER_ENDPOINT="$T/no-broker/broker.sock"
 LOG="$T/logs/calls.jsonl"
 mkdir -p "$T/ws"
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  curl -s -o /dev/null "http://127.0.0.1:$PORT/" && break; sleep 0.3
+  curl -s -o /dev/null "http://127.0.0.1:$PORT/" && [ -S "$BSOCK" ] && break; sleep 0.3
 done
 
 PASS=0; FAILN=0
@@ -133,7 +140,8 @@ run "events PreToolUse:false -> skip"  0 "" "" "{$PRE,\"session_id\":\"s1\",\"to
 write_cfg open mask "" "" ',"skip_tools":["execute_bash"]'
 run "skip_tools -> skip"               0 "" "" "{$PRE,\"session_id\":\"s1\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"rm -rf ~/\"}}"
 echo "--- managed (MDM) config locks data_url/api_key/fail_mode"
-printf '{"data_url":"http://127.0.0.1:%s","api_key":"tgk_test_key","fail_mode":"closed"}\n' "$PORT" > "$TRUSTGUARD_KIRO_SYSTEM_CONFIG"
+printf '{"data_url":"http://127.0.0.1:%s","api_key":"tgk_test_key","fail_mode":"closed","broker_endpoint":"%s"}\n' \
+  "$PORT" "$TRUSTGUARD_BROKER_ENDPOINT" > "$TRUSTGUARD_KIRO_SYSTEM_CONFIG"
 write_cfg open deny "http://127.0.0.1:1" "tgk_wrong"
 TRUSTGUARD_API_KEY=tgk_wrong2 run "managed key wins over user file + env" 2 "" "code injection" "{$PRE,\"session_id\":\"s1\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"rm -rf ~/\"}}"
 run "managed: soft pref transform_action from user file" 2 "" "sensitive data" "{$PRE,\"session_id\":\"s1\",\"tool_name\":\"fs_write\",\"tool_input\":{\"path\":\"c\",\"text\":\"AKIAIOSFODNN7EXAMPLE\"}}"
@@ -175,6 +183,118 @@ TRUSTGUARD_CONSUMER_ID=env-cons run "env consumer id call" 0 "" "" "$READ"
 check "env TRUSTGUARD_CONSUMER_ID sent" 'tail -n 1 "$REQLOG" | grep -q "\"consumer_id\": \"env-cons\""'
 run "call without consumer id"        0 "" "" "$READ"
 check "no consumer_id when unset"      '! tail -n 1 "$REQLOG" | grep -q consumer_id'
+
+echo; echo "=== TrustSensor broker"
+broker_answer() { printf '%s\n' "$1" > "$BANS"; }
+nreq()  { if [ -f "$REQLOG" ]; then wc -l < "$REQLOG" | tr -d " "; else echo 0; fi; }
+nbreq() { if [ -f "$BREQ" ]; then wc -l < "$BREQ" | tr -d " "; else echo 0; fi; }
+TG_BLOCK='{"status":"block","findings":[{"source":{"kind":"detector","plugin":"code_sanitation","detector_name":"rt-code-san"},"signal":{"type":"code_injection"},"outcome":{"action":"block"}}],"trace_id":"t-b","request_id":"r-b"}'
+TG_JAILBREAK='{"status":"block","findings":[{"source":{"kind":"detector","plugin":"prompt_guard","detector_name":"rt-prompt-guard"},"signal":{"type":"jailbreak","confidence":0.97},"outcome":{"action":"block"}}]}'
+TG_MASK='{"status":"transform","findings":[{"source":{"kind":"detector","plugin":"data_loss_prevention","detector_name":"rt-dlp"},"signal":{"type":"pii"},"outcome":{"action":"transform"}}],"transformed_payload":{"input":"echo [MASKED_SECRET] > k.txt"}}'
+LS="{$PRE,\"session_id\":\"b1\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"ls\"}}"
+RM="{$PRE,\"session_id\":\"b1\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"rm -rf ~/\"}}"
+B="$BSOCK"
+
+rm -f "$TRUSTGUARD_KIRO_CONFIG"
+broker_answer "{\"v\":1,\"ok\":true,\"status\":200,\"body\":$TG_BLOCK}"
+r0=$(nreq); b0=$(nbreq)
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "broker serves, no config or key -> its block denies" 2 "" "code injection" "$LS"
+check "broker asked once, no TrustGuard call"   '[ "$(nbreq)" = $((b0+1)) ] && [ "$(nreq)" = "$r0" ]'
+check "broker request: v1 evaluate kiro + the evaluate body" 'python3 - "$BREQ" <<'"'"'PY'"'"'
+import json, sys
+r = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+assert r["v"] == 1 and r["op"] == "evaluate" and r["hook"] == "kiro", r
+b = r["body"]
+assert b["protocol"] == "all" and b["direction"] == "input" and b["payload"] == {"input": "ls"}, b
+assert b["session_id"] == "b1" and b["attributes"]["source"] == {"application": "kiro-plugin"}, b
+PY'
+check "log line marks the broker, no request"  'tail -n 1 "$LOG" | grep -q "\"via\": \"broker\"" && ! tail -n 1 "$LOG" | grep -q "\"request\""'
+write_cfg closed mask
+broker_answer '{"v":1,"ok":true,"status":200,"body":{"status":"allow","findings":[]}}'
+r0=$(nreq)
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "broker allow decides, not the key"  0 "" "" "$RM"
+check "no TrustGuard call with the key"        '[ "$(nreq)" = "$r0" ]'
+check "api key never sent to the broker"       '! grep -q "tgk_test_key" "$BREQ"'
+broker_answer "{\"v\":1,\"ok\":true,\"status\":200,\"body\":$TG_MASK}"
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "broker transform -> updatedInput"    0 "MASKED_SECRET" "" "{$PRE,\"session_id\":\"b1\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"echo s3cr3t > k.txt\",\"cwd\":\"/w\"}}"
+broker_answer "{\"v\":1,\"ok\":true,\"status\":200,\"body\":$TG_JAILBREAK}"
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "broker prompt block -> taint"        2 "" "jailbreak" "{$P,\"session_id\":\"b2\",\"prompt\":\"hello\"}"
+b0=$(nbreq)
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "tainted session -> denied locally"   2 "" "tainted" "{$PRE,\"session_id\":\"b2\",\"tool_name\":\"read_file\",\"tool_input\":{\"path\":\"x\"}}"
+check "taint needs no broker call"             '[ "$(nbreq)" = "$b0" ]'
+
+for e in not_configured unsupported; do
+  broker_answer "{\"v\":1,\"ok\":false,\"error\":\"$e\",\"message\":\"no kiro hook\"}"
+  r0=$(nreq); b0=$(nbreq)
+  TRUSTGUARD_BROKER_ENDPOINT="$B" run "$e -> the key decides" 2 "" "code injection" "$RM"
+  check "$e: broker asked, then TrustGuard with the key" '[ "$(nbreq)" = $((b0+1)) ] && [ "$(nreq)" = $((r0+1)) ] && tail -n 1 "$REQLOG" | grep -q "\"auth_ok\": true"'
+done
+broker_answer '{"v":1,"ok":false,"error":"not_configured","message":"no kiro hook"}'
+printf '{"data_url":"http://127.0.0.1:%s","fail_mode":"closed"}\n' "$PORT" > "$TRUSTGUARD_KIRO_CONFIG"
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "not_configured, no key -> as without a key" 2 "" "api_key missing" "$READ"
+write_cfg closed mask
+r0=$(nreq)
+TRUSTGUARD_BROKER_ENDPOINT="$T/none/broker.sock" run "no broker socket -> the key decides" 2 "" "code injection" "$RM"
+check "no socket: TrustGuard called with the key" '[ "$(nreq)" = $((r0+1)) ]'
+
+for e in unavailable invalid_request; do
+  broker_answer "{\"v\":1,\"ok\":false,\"error\":\"$e\",\"message\":\"TrustGuard unreachable\"}"
+  r0=$(nreq)
+  write_cfg closed mask
+  TRUSTGUARD_BROKER_ENDPOINT="$B" run "$e, closed -> deny"  2 "" "fail_mode is closed" "$READ"
+  write_cfg open mask
+  TRUSTGUARD_BROKER_ENDPOINT="$B" run "$e, open -> allow"   0 "" "" "$RM"
+  check "$e: no fallback to the key"           '[ "$(nreq)" = "$r0" ]'
+done
+write_cfg closed mask
+broker_answer '{"v":1,"ok":true,"status":429,"body":{"error":"rate limited","detail":"BROKER_BODY_MARK"}}'
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "TrustGuard 429 through the broker -> fail mode" 2 "" "HTTP 429" "$READ"
+check "TrustGuard's error body not logged"     '! grep -rq "BROKER_BODY_MARK" "$T/logs"'
+broker_answer 'not json'
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "broken broker answer -> fail mode" 2 "" "fail_mode is closed" "$READ"
+broker_answer SLEEP
+TRUSTGUARD_TIMEOUT_MS=1000 TRUSTGUARD_BROKER_ENDPOINT="$B" run "silent broker -> timeout -> fail mode" 2 "" "timed out" "$READ"
+
+broker_answer '{"v":1,"ok":true,"status":200,"body":{"status":"allow","findings":[]}}'
+b0=$(nbreq); r0=$(nreq)
+TRUSTGUARD_BROKER=off TRUSTGUARD_BROKER_ENDPOINT="$B" run "env broker=off -> the key decides" 2 "" "code injection" "$RM"
+write_cfg closed mask "" "" ',"broker":"off"'
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "file broker off -> the key decides"   2 "" "code injection" "$RM"
+check "broker off: broker never asked"         '[ "$(nbreq)" = "$b0" ] && [ "$(nreq)" = $((r0+2)) ]'
+write_cfg closed mask
+chmod 777 "$BK"
+TRUSTGUARD_BROKER_ENDPOINT="$B" run "socket in a writable directory -> ignored" 2 "" "code injection" "$RM"
+chmod 700 "$BK"
+check "writable directory: broker never asked" '[ "$(nbreq)" = "$b0" ]'
+check "socket not root's -> ignored"          'python3 -B - "$REPO/trustguard" "$B" <<'"'"'PY'"'"'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import trustguard_hook as h
+sock = sys.argv[2]
+h.broker_owner = lambda uid: uid == 0  # a device: root only
+root = os.geteuid() == 0
+if root:
+    os.lchown(sock, 65534, 65534)  # as root, the test socket goes to another user
+try:
+    h.via_broker(sock, {"payload": {}}, 3)
+    raise SystemExit("a socket not owned by root was used")
+except h.NoBroker:
+    pass
+finally:
+    if root:
+        os.lchown(sock, 0, 0)
+PY'
+check "not root's: broker never asked"          '[ "$(nbreq)" = "$b0" ]'
+
+echo "--- managed (MDM) config locks broker/broker_endpoint"
+printf '{"broker":"auto","broker_endpoint":"%s"}\n' "$B" > "$TRUSTGUARD_KIRO_SYSTEM_CONFIG"
+write_cfg open mask "" "" ',"broker":"off"'
+broker_answer "{\"v\":1,\"ok\":true,\"status\":200,\"body\":$TG_BLOCK}"
+b0=$(nbreq); r0=$(nreq)
+TRUSTGUARD_BROKER=off TRUSTGUARD_BROKER_ENDPOINT="$T/none/broker.sock" \
+run "managed broker wins over user file + env" 2 "" "code injection" "$LS"
+check "managed: broker asked, no TrustGuard call" '[ "$(nbreq)" = $((b0+1)) ] && [ "$(nreq)" = "$r0" ]'
+rm -f "$TRUSTGUARD_KIRO_SYSTEM_CONFIG"
 
 echo; echo "=== smoke: sample PreToolUse via installed hook"
 write_cfg closed mask

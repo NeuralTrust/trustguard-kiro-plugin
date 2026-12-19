@@ -16,9 +16,14 @@ session; every later PreToolUse of that session is denied without calling the
 API. (UserPromptSubmit cannot be blocked in Kiro today, kirodotdev/Kiro#11050,
 so taint is how a blocked prompt is enforced.)
 
+TrustSensor broker: where the TrustSensor endpoint agent serves this hook on
+the device, build evaluates through its local broker (no API key needed) and
+writes the decision itself; elsewhere it evaluates with the key as before.
+
 Subcommands (called by trustguard-hook.sh, never by users):
   build  <workdir> <label>   reads workdir/stdin.json, writes req.json + meta.json,
-                             prints CALL | DONE (DONE = decision already written)
+                             prints CALL | DONE (DONE = decision already written,
+                             e.g. by the TrustSensor broker)
   decide <workdir>           reads meta.json, resp.body, curl.info; writes
                              out.txt / err.txt / code.txt and the log line
   failmode                   prints "closed" or "open"
@@ -28,7 +33,10 @@ import datetime
 import json
 import os
 import re
+import socket
+import stat
 import sys
+import threading
 import time
 
 SOURCE_APPLICATION = "kiro-plugin"   # codex sends "codex-plugin"
@@ -45,8 +53,11 @@ DEFAULTS = {
     "skip_tools": [],
     "events": {},                    # e.g. {"PostToolUse": false}
     "debug": False,                  # log every call incl. request payload
+    "broker": "auto",                # auto | off: evaluate through the TrustSensor broker where it serves the hook
+    "broker_endpoint": "",           # the broker's socket (or pipe) path; for tests
 }
-LOCKED = ("data_url", "api_key", "fail_mode")  # cannot be overridden in managed mode
+# cannot be overridden in managed mode
+LOCKED = ("data_url", "api_key", "fail_mode", "broker", "broker_endpoint")
 BLOCK_MSG = "TrustGuard blocked this action"   # codex/cursor applyVerdict
 ASK_MSG = "A TrustGuard policy needs your approval to continue."
 CLOSED_MSG = "TrustGuard is unreachable and fail_mode is closed; action denied."
@@ -104,14 +115,14 @@ def _read_json(path):
 
 def load_config():
     """Same layering as the codex plugin: env > user file > managed file >
-    default, except that a managed (MDM) file carrying an api_key locks
-    data_url, api_key and fail_mode."""
+    default, except that a managed (MDM) file carrying an api_key or a broker
+    setting locks data_url, api_key, fail_mode, broker and broker_endpoint."""
     cfg = dict(DEFAULTS)
     errors = []
     sysc, e = _read_json(system_config_path())
     if e:
         errors.append(e)
-    managed = bool(sysc and str(sysc.get("api_key") or "").strip())
+    managed = bool(sysc and (str(sysc.get("api_key") or "").strip() or str(sysc.get("broker") or "").strip()))
     if sysc:
         cfg.update(sysc)
     user, e = _read_json(config_path())
@@ -128,6 +139,8 @@ def load_config():
         "transform_action": os.environ.get("TRUSTGUARD_TRANSFORM_ACTION"),
         "timeout_ms": os.environ.get("TRUSTGUARD_TIMEOUT_MS"),
         "consumer_id": os.environ.get("TRUSTGUARD_CONSUMER_ID"),
+        "broker": os.environ.get("TRUSTGUARD_BROKER"),
+        "broker_endpoint": os.environ.get("TRUSTGUARD_BROKER_ENDPOINT"),
     }
     for k, v in env.items():
         if v and not (managed and k in LOCKED):
@@ -139,6 +152,9 @@ def load_config():
         cfg["fail_mode"] = "open"
     if cfg.get("transform_action") not in ("mask", "ask", "deny"):
         cfg["transform_action"] = "mask"
+    if cfg.get("broker") != "off":
+        cfg["broker"] = "auto"
+    cfg["broker_endpoint"] = str(cfg.get("broker_endpoint") or "").strip()
     for k, d in (("timeout_ms", 5000), ("max_content_bytes", 256 * 1024)):
         try:
             cfg[k] = int(cfg[k]) if int(cfg[k]) > 0 else d
@@ -465,6 +481,202 @@ def fail(meta, cfg, wd, error):
     log(rec, cfg["debug"])
 
 
+# ---------------------------------------------------------------- TrustSensor broker
+# The TrustSensor endpoint agent runs a local broker (TrustSensor's docs/broker.md). When it serves this hook on the
+# device, the hook evaluates through it: the agent authenticates the device to TrustGuard and states who ran the hook
+# (the MDM email of the OS account), so the device needs no API key. A broker that does not serve this hook here
+# answers not_configured, and the hook evaluates with its own key as before. Port of the Claude Code plugin's
+# cli/broker*.go.
+BROKER_PROTOCOL = 1
+BROKER_HOOK = "kiro"
+BROKER_MAX_ANSWER = (1 << 20) + (64 << 10)  # TrustGuard's answer, as read from /v1/evaluate, and the envelope
+WINDOWS = sys.platform.startswith("win")
+
+
+class NoBroker(Exception):
+    """The broker is absent or does not serve this hook here: evaluate with the API key."""
+
+
+class BrokerError(Exception):
+    """The broker or TrustGuard failed: apply the fail mode."""
+
+
+def default_broker_endpoint():
+    """Where the agent listens on this OS."""
+    if WINDOWS:
+        return r"\\.\pipe\TrustSensor.Broker"
+    if sys.platform.startswith("linux"):
+        return "/run/trustsensor/broker.sock"
+    return "/var/run/trustsensor/broker.sock"
+
+
+def broker_endpoint(cfg):
+    """Where to look for the TrustSensor broker; "" when it is off."""
+    if cfg["broker"] == "off":
+        return ""
+    return cfg["broker_endpoint"] or default_broker_endpoint()
+
+
+def broker_owner(uid):
+    """Whether uid may own the broker's socket and its directory: root, or this user (a socket of its own stands in
+    for no one else)."""
+    return uid == 0 or uid == os.geteuid()
+
+
+def _dial_socket(path, timeout):
+    """Connects to the broker's socket at path, if root (or this user) owns it and its directory: no other user can
+    stand in for the agent."""
+    directory = os.path.dirname(path) or "."
+    d = os.lstat(directory)
+    if not stat.S_ISDIR(d.st_mode) or not broker_owner(d.st_uid) or d.st_mode & 0o022:
+        raise OSError("%s may be written by another user" % directory)
+    st = os.lstat(path)
+    if not stat.S_ISSOCK(st.st_mode):
+        raise OSError(path + " is not a socket")
+    if not broker_owner(st.st_uid):
+        raise OSError(path + " is not root's")
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        conn.settimeout(timeout)
+        conn.connect(path)
+    except OSError:
+        conn.close()
+        raise
+    return conn
+
+
+def _dial_pipe(name):
+    """Opens the broker's pipe, if the system owns it: a user who created a pipe of that name while the agent was
+    stopped owns it themselves, and is refused."""
+    f = open(name, "r+b", buffering=0)
+    try:
+        owner = _pipe_owner(f)
+    except Exception:
+        f.close()
+        raise
+    if owner not in ("S-1-5-18", "S-1-5-32-544"):  # SYSTEM, Administrators
+        f.close()
+        raise OSError("the broker pipe is owned by %s, not the system" % owner)
+    return f
+
+
+def _pipe_owner(f):
+    """The owner SID of the pipe open as f (GetSecurityInfo, through ctypes: stdlib only)."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    pp = ctypes.POINTER(ctypes.c_void_p)
+    advapi32.GetSecurityInfo.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD, pp, pp, pp, pp, pp]
+    advapi32.GetSecurityInfo.restype = wintypes.DWORD
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, pp]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    owner, sd, sid = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
+    se_kernel_object, owner_security_information = 6, 1
+    r = advapi32.GetSecurityInfo(msvcrt.get_osfhandle(f.fileno()), se_kernel_object, owner_security_information,
+                                 ctypes.byref(owner), None, None, None, ctypes.byref(sd))
+    if r != 0:
+        raise OSError("read the broker pipe's owner: error %d" % r)
+    try:
+        if not advapi32.ConvertSidToStringSidW(owner, ctypes.byref(sid)):
+            raise OSError("read the broker pipe's owner: error %d" % ctypes.get_last_error())
+        try:
+            return ctypes.wstring_at(sid.value)
+        finally:
+            kernel32.LocalFree(sid)
+    finally:
+        kernel32.LocalFree(sd)
+
+
+def _read_line(read):
+    """The first line read() gives, without reading much past BROKER_MAX_ANSWER."""
+    buf = bytearray()
+    while b"\n" not in buf and len(buf) <= BROKER_MAX_ANSWER:
+        chunk = read(65536)
+        if not chunk:
+            break
+        buf += chunk
+    return bytes(buf[:BROKER_MAX_ANSWER]).split(b"\n", 1)[0]
+
+
+def _socket_exchange(conn, line, deadline):
+    def remaining():
+        left = deadline - time.time()
+        if left <= 0:
+            raise socket.timeout("timed out")
+        return left
+
+    def read(n):
+        conn.settimeout(remaining())
+        return conn.recv(n)
+
+    try:
+        conn.settimeout(remaining())
+        conn.sendall(line)
+        return _read_line(read)
+    finally:
+        conn.close()
+
+
+def _pipe_exchange(f, line, deadline):
+    """A pipe has no timeout of its own: the exchange runs in a thread that the deadline leaves behind (the hook
+    exits right after)."""
+    out = {}
+
+    def talk():
+        try:
+            view = memoryview(line)
+            while view:
+                view = view[f.write(view):]
+            out["line"] = _read_line(f.read)
+        except Exception as e:  # noqa: BLE001 - handed to the caller
+            out["error"] = e
+        finally:
+            f.close()
+
+    t = threading.Thread(target=talk, daemon=True)
+    t.start()
+    t.join(max(deadline - time.time(), 0))
+    if t.is_alive():
+        raise socket.timeout("timed out")
+    if "error" in out:
+        raise out["error"]
+    return out["line"]
+
+
+def via_broker(endpoint, body, timeout):
+    """Evaluates body (the /v1/evaluate request) through the broker at endpoint: TrustGuard's (status, answer) as
+    they came. NoBroker means evaluate with the key; BrokerError is the broker's failure, for the fail mode. The API
+    key is never sent, and nothing here is logged."""
+    deadline = time.time() + timeout
+    line = json.dumps({"v": BROKER_PROTOCOL, "op": "evaluate", "hook": BROKER_HOOK, "body": body},
+                      ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+    try:
+        conn = _dial_pipe(endpoint) if WINDOWS else _dial_socket(endpoint, timeout)
+    except OSError as e:
+        raise NoBroker(str(e))
+    try:
+        raw = (_pipe_exchange if WINDOWS else _socket_exchange)(conn, line, deadline)
+    except socket.timeout:
+        raise BrokerError("call the TrustSensor broker: timed out")
+    except OSError as e:
+        raise BrokerError("call the TrustSensor broker: %s" % e)
+    try:
+        ans = json.loads(raw)
+        if not isinstance(ans, dict):
+            raise ValueError("not an object")
+    except ValueError as e:
+        raise BrokerError("decode the TrustSensor broker's answer: %s" % e)
+    if ans.get("ok") is not True:
+        if ans.get("error") in ("not_configured", "unsupported"):
+            raise NoBroker(str(ans.get("message") or ans.get("error")))
+        raise BrokerError("TrustSensor broker %s: %s" % (ans.get("error"), ans.get("message")))
+    return ans.get("status"), ans.get("body")
+
+
 # ---------------------------------------------------------------- commands
 def cmd_build(wd, label):
     t0 = time.time()
@@ -508,26 +720,54 @@ def cmd_build(wd, label):
                                                    t.get("reason") or "blocked"))
             return done({"decision": "taint-deny", "taint": t}, "", msg + "\n", 2)
 
-    if cfg_err:
+    def config_failure():
+        meta["log"].pop("request", None)
         meta["log"]["request_shape"] = "n/a"
         fail(meta, cfg, wd, cfg_err)
         print("DONE")
-        return
-    if cfg["events"].get(name) is False:
-        return done({"decision": "skip", "why": "event disabled in config"})
-    if tool and tool in cfg["skip_tools"]:
-        return done({"decision": "skip", "why": "tool in skip_tools"})
 
-    attrs = {k: v for k, v in ev.items() if k not in CONTENT_FIELDS}
-    req, shape = build_request(cfg, ev, attrs)
-    meta["shape"] = shape
-    meta["log"]["request_shape"] = shape
-    if req is None:
-        return done({"decision": "skip", "why": shape})
+    # The TrustSensor broker needs neither the key nor data_url: a config error stands where the broker does not
+    # evaluate the event, and comes first where the broker is off, as without an agent.
+    endpoint = broker_endpoint(cfg)
+    if cfg_err and not endpoint:
+        return config_failure()
+    skip, req = None, None
+    if cfg["events"].get(name) is False:
+        skip = "event disabled in config"
+    elif tool and tool in cfg["skip_tools"]:
+        skip = "tool in skip_tools"
+    else:
+        attrs = {k: v for k, v in ev.items() if k not in CONTENT_FIELDS}
+        req, shape = build_request(cfg, ev, attrs)
+        meta["shape"] = shape
+        meta["log"]["request_shape"] = shape
+        if req is None:
+            skip = shape
+    answer = None
+    if req is not None:
+        sj = short_json(req)
+        meta["log"]["request"] = req if len(sj) < 2000 else sj
+        if endpoint:
+            t_broker = time.time()
+            try:
+                answer = via_broker(endpoint, req, cfg["timeout_ms"] / 1000.0)
+            except NoBroker:
+                pass  # evaluate with the key, as without an agent
+            except BrokerError as e:
+                meta["log"]["via"] = "broker"
+                fail(meta, cfg, wd, str(e))
+                print("DONE")
+                return
+    if cfg_err and answer is None:
+        return config_failure()
+    if skip:
+        return done({"decision": "skip", "why": skip})
+    if answer is not None:
+        broker_verdict(cfg, meta, wd, answer, round((time.time() - t_broker) * 1000))
+        print("DONE")
+        return
     with open(os.path.join(wd, "req.json"), "w", encoding="utf-8") as f:
         json.dump(req, f, ensure_ascii=False)
-    sj = short_json(req)
-    meta["log"]["request"] = req if len(sj) < 2000 else sj
     with open(os.path.join(wd, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f)
     # curl parameters (the key goes through a 0600 header file, never argv)
@@ -560,16 +800,6 @@ def cmd_decide(wd):
     rec.update({"http_status": http, "latency_ms": latency, "curl_rc": curl_rc})
     meta["log"] = rec
 
-    def finish(extra, out="", err="", code=0):
-        write_outputs(wd, out, err, code)
-        r = dict(rec)
-        r.update(extra)
-        r["exit_code"] = code
-        r["stdout_sent"] = out.strip()
-        r["stderr_sent"] = err.strip()
-        r["total_ms"] = round((time.time() - meta["t0"]) * 1000)
-        log(r, cfg["debug"])
-
     if curl_rc != "0":
         return fail(meta, cfg, wd, "curl failed rc=%s (timeout/unreachable)" % curl_rc)
     body = open(os.path.join(wd, "resp.body"), encoding="utf-8", errors="replace").read(1 << 20)
@@ -581,6 +811,33 @@ def cmd_decide(wd):
             raise ValueError("not an object")
     except ValueError as e:
         return fail(meta, cfg, wd, "decode evaluate response: %s" % e)
+    verdict(cfg, meta, rec, wd, res)
+
+
+def broker_verdict(cfg, meta, wd, answer, latency_ms):
+    """Applies TrustGuard's answer through the TrustSensor broker as cmd_decide applies /v1/evaluate's."""
+    status, res = answer
+    rec = dict(meta["log"])
+    rec.update({"via": "broker", "http_status": str(status), "latency_ms": latency_ms})
+    meta["log"] = rec
+    if status != 200:  # as from /v1/evaluate: an error for the fail mode (TrustGuard's body is not logged)
+        return fail(meta, cfg, wd, "trustguard HTTP %s" % status)
+    if not isinstance(res, dict):
+        return fail(meta, cfg, wd, "decode evaluate response: not an object")
+    verdict(cfg, meta, rec, wd, res)
+
+
+def verdict(cfg, meta, rec, wd, res):
+    """Maps TrustGuard's answer res onto Kiro's hook contract and logs it."""
+    def finish(extra, out="", err="", code=0):
+        write_outputs(wd, out, err, code)
+        r = dict(rec)
+        r.update(extra)
+        r["exit_code"] = code
+        r["stdout_sent"] = out.strip()
+        r["stderr_sent"] = err.strip()
+        r["total_ms"] = round((time.time() - meta["t0"]) * 1000)
+        log(r, cfg["debug"])
 
     status = res.get("status") or ""
     reason = primary_reason(res.get("findings"))
