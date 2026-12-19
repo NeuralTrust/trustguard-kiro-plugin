@@ -73,8 +73,10 @@ Repeat `make install-local WORKSPACE=…` for every project you want protected
    - Linux: `/etc/trustguard/kiro.json`
    - Windows: `%ProgramData%\TrustGuard\kiro.json`
 
-   When the managed file has an `api_key`, its `data_url`, `api_key` and
-   `fail_mode` cannot be overridden by the user file or environment.
+   When the managed file has an `api_key` or a `broker` setting, its
+   `data_url`, `api_key`, `fail_mode`, `broker` and `broker_endpoint` cannot
+   be overridden by the user file or environment. On devices with the
+   TrustSensor endpoint agent no key is needed (see below).
 3. Ship the hook files (`scripts/install-hooks.py install …`) into the
    workspaces you manage.
 
@@ -104,9 +106,33 @@ Repeat `make install-local WORKSPACE=…` for every project you want protected
 | `skip_tools` | `[]` | | Tool names never sent to TrustGuard |
 | `shell_tools` | `["execute_bash","execute_pwsh"]` | | Tools evaluated as shell commands |
 | `debug` | `false` | `TRUSTGUARD_DEBUG=1` | Log every call, including the request payload |
+| `broker` | `auto` | `TRUSTGUARD_BROKER` | `auto` evaluates through the TrustSensor endpoint agent where it serves the hook; `off` always uses `api_key` |
+| `broker_endpoint` | the agent's | `TRUSTGUARD_BROKER_ENDPOINT` | The broker's socket (or pipe) path; for tests |
 
 Precedence, as in the Codex plugin: env > user file > managed file > default
-(managed `data_url` / `api_key` / `fail_mode` are locked).
+(managed `data_url` / `api_key` / `fail_mode` / `broker` / `broker_endpoint`
+are locked).
+
+## With the TrustSensor endpoint agent
+
+Where the TrustSensor endpoint agent runs, the hook evaluates through its
+local broker (`/var/run/trustsensor/broker.sock` on macOS,
+`/run/trustsensor/broker.sock` on Linux, `\\.\pipe\TrustSensor.Broker` on
+Windows) before anything else, as hook type `kiro`. The agent authenticates
+the device to TrustGuard and states who ran the hook (the MDM email of the OS
+account), so the device needs no `tgk_…` key and no `data_url`. The key is
+never sent to the broker; the plugin log is the same as with the key, its
+lines marked `"via": "broker"`.
+
+| The broker | The hook |
+|---|---|
+| Serves the hook | Uses TrustGuard's answer exactly as from `/v1/evaluate`; a TrustGuard error applies `fail_mode` |
+| Is absent, or answers `not_configured` | Evaluates with `api_key` as before; without one (or without `data_url`), as without a key |
+| Answers `unavailable` | Applies `fail_mode` (it does not fall back to the key) |
+
+The hook uses the socket only if root owns it and its directory; on Windows,
+only a pipe the system owns. `"broker": "off"` (or `TRUSTGUARD_BROKER=off`)
+always uses the key.
 
 ## Uninstall
 
@@ -142,7 +168,7 @@ deleted automatically; remove it by hand if you no longer need the key.
 |---|---|
 | [`trustguard/`](./trustguard/) | Hook runtime (`trustguard-hook.sh`, `trustguard_hook.py`) and the Kiro hook templates |
 | [`scripts/`](./scripts/) | `install.sh`, `uninstall.sh`, `setup-key.sh`, `install-hooks.py` |
-| [`tests/`](./tests/) | Offline test suite against a local TrustGuard mock |
+| [`tests/`](./tests/) | Offline test suite against a local TrustGuard mock and a TrustSensor broker mock |
 
 ```bash
 make test            # offline tests (mock TrustGuard, no key needed)
