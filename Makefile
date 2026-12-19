@@ -7,7 +7,7 @@ test: ## Run the offline test suite (mock TrustGuard, no real key)
 	bash tests/run-tests.sh
 
 lint: ## Syntax-check the sources
-	bash -n trustguard/trustguard-hook.sh scripts/*.sh tests/run-tests.sh
+	for f in trustguard/trustguard-hook.sh scripts/*.sh tests/run-tests.sh; do bash -n "$$f" || exit 1; done
 	python3 -m py_compile trustguard/trustguard_hook.py scripts/install-hooks.py tests/mock_trustguard.py
 
 # Copies the runtime to ~/.trustguard/kiro/ and writes the workspace hooks with
