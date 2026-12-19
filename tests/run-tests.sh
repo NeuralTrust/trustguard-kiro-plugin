@@ -150,7 +150,7 @@ check "quiet line has no request"      '! grep -q "\"request\"" "$LOG"'
 write_cfg open mask "" "" ',"debug":true'
 run "debug allow"                      0 "" "" "{$PRE,\"session_id\":\"q1\",\"tool_name\":\"read_file\",\"tool_input\":{\"path\":\"README.md\"}}"
 check "debug logs request"             '[ "$(wc -l < "$LOG" | tr -d " ")" = 2 ] && tail -n 1 "$LOG" | grep -q "\"request\""'
-check "log file is 0600"               '[ "$(stat -f %Lp "$LOG" 2>/dev/null || stat -c %a "$LOG")" = 600 ]'
+check "log file is 0600"               '[ "$(stat -c %a "$LOG" 2>/dev/null || stat -f %Lp "$LOG")" = 600 ]'
 check "api key never in logs"          '! grep -rq "tgk_test_key" "$T/logs"'
 
 echo; echo "=== request shape"
