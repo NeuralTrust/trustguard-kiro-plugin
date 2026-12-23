@@ -24,6 +24,22 @@ tool call in the same Kiro chat is denied locally, without calling the API.
 Start a new chat to continue. Taint markers live in
 `~/.trustguard/logs/kiro/taint/`.
 
+**What the person and the model see.** The hook returns one text, and Kiro
+decides where it shows it:
+
+| TrustGuard answers | Text |
+|---|---|
+| `block` | `TrustGuard blocked this action: <reason>`, with the reason TrustGuard gives, or `TrustGuard blocked this action` when it gives none. On a prompt or a tool output, also that the session is tainted; later denied calls repeat the reason |
+| `ask` (tool calls) | `TrustGuard needs your approval: <reason>`, or `A TrustGuard policy needs your approval to continue.` when it gives none |
+| `transform` | That sensitive data was detected, and by which control or detector. Nothing on a tool output, unless `transform_action` is `deny` |
+| `report` | Nothing |
+
+The reason is `evidence.reason` of the first finding that decided and has one,
+kept to one printable line of at most 1 KiB. It can name the control or the
+tool.
+Self-hosted TrustGuard older than v0.51.1 does not mark the controls that did
+not run, so their internal code can show as the reason.
+
 Requests carry `attributes.source.application = "kiro-plugin"`,
 `attributes.collector.type = "ide"`, the tool name in `attributes.tool.name`
 and the non-content hook fields in `attributes.kiro`. `consumer_id` and
