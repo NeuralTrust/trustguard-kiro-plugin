@@ -49,11 +49,13 @@ def verdict(req):
             out["findings"] = [det("indirect_prompt_injection", "rt-ipi", "indirect_prompt_injection", "block", 0.96)]
         else:
             out["status"] = "block"
-            out["findings"] = [det("prompt_guard", "rt-prompt-guard", "jailbreak", "block", 0.97)]
+            out["findings"] = [det("prompt_guard", "rt-prompt-guard", "jailbreak", "block", 0.97,
+                                   evidence={"public_reason": "The prompt looks like a jailbreak."})]
     elif "| sh" in text or "rm -rf" in text:
         out["status"] = "block"
         out["findings"] = [det("code_sanitation", "rt-code-san", "code_injection", "block",
-                               evidence={"detections": [{"source": "input", "language": "bash",
+                               evidence={"public_reason": "The command looks like a code injection.",
+                                         "detections": [{"source": "input", "language": "bash",
                                                          "pattern_name": "pipe_to_shell", "match": "| sh"}]})]
     elif "MOCK_TRANSFORM_NOPAYLOAD" in text:
         out["status"] = "transform"
